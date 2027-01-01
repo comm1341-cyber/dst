@@ -3509,7 +3509,7 @@ if (typeof module === 'object' && module && module.exports) module.exports = { c
 (function () {
   'use strict';
   if (window.__dstSafari) return;
-  const KIT = 3; // Safari版の部品の版（3: OpenRouter のキーがなくても使える）
+  const KIT = 4; // Safari版の部品の版（3: OpenRouter のキーがなくても使える。4: 添付の見直し＝PDF の読み取り・「書き直して送る」の添付）
   const ROOT = '/dst';
   const OU_HOST = 'api.openuncensored.com';
   const realFetch = window.fetch.bind(window);
@@ -14460,18 +14460,65 @@ threadEl.addEventListener('click', async e => {
 });
 
 function startEdit(msgEl, c, idx) {
+  // Safari版 4: 書き直すときに、画像とファイルを足したり外したりできる
   const m = c.messages[idx];
-  msgEl.innerHTML = `<div class="edit-box"><textarea></textarea><div class="row"><button class="btn" data-e="cancel">キャンセル</button><button class="btn primary" data-e="save">保存して送信</button></div></div>`;
+  msgEl.innerHTML = `<div class="edit-box"><div class="attach-strip" hidden></div><textarea></textarea><div class="row"><button class="btn edit-add" type="button" data-e="add" title="画像・ファイルを足す" aria-label="画像・ファイルを足す">${ICON.clip}<span>添付</span></button><button class="btn" type="button" data-e="cancel">キャンセル</button><button class="btn primary" type="button" data-e="save">保存して送信</button><div class="edit-busy" hidden>読み込んでいます…</div></div><input type="file" multiple hidden></div>`;
   const ta = msgEl.querySelector('textarea');
+  const strip = msgEl.querySelector('.attach-strip'), pick = msgEl.querySelector('input[type=file]');
+  const saveBtn = msgEl.querySelector('[data-e="save"]'), busyEl = msgEl.querySelector('.edit-busy');
+  // いま付いている画像とファイル（外したものはここから消える。足したものには fresh の印）
+  let att = [...(Array.isArray(m.images) ? m.images : []).map(x => ({ ...x })), ...(Array.isArray(m.files) ? m.files : []).map(x => ({ ...x, file: true }))];
+  let busy = 0;
+  const paint = () => {
+    strip.innerHTML = '';
+    const before = { messages: c.messages.slice(0, idx) };
+    let ni = convImages(before).length, nf = convFiles(before).length;
+    for (const a of att) {
+      const rm = () => { att = att.filter(x => x !== a); paint(); };
+      strip.appendChild(a.file ? fileChip(a, ++nf, rm) : attThumb(a, ++ni, rm));
+    }
+    strip.hidden = !att.length;
+    saveBtn.disabled = busy > 0;
+    busyEl.hidden = !busy;
+  };
+  const add = async files => {
+    for (const f of [...files]) {
+      if (att.length + busy >= ATT_MAX_COUNT) { toast(`画像とファイルは 1 回に合わせて ${ATT_MAX_COUNT} 個まで添付できます`); break; }
+      const img = isImageFile(f);
+      busy++; paint();
+      try {
+        if (img) att.push({ id: uid(), fresh: true, ...(await prepareImage(f)) });
+        else att.push({ id: uid(), file: true, fresh: true, ...(await extractFile(f)) });
+      } catch (e) {
+        toast(img ? `「${f.name || '画像'}」を読み込めませんでした` : `「${f.name || 'ファイル'}」を読み込めませんでした${e instanceof FileReadError ? `: ${e.message}` : ''}`);
+      } finally { busy--; paint(); }
+    }
+  };
+  pick.accept = FILE_ACCEPT;
+  msgEl.querySelector('[data-e="add"]').onclick = () => pick.click();
+  pick.addEventListener('change', e => { add(e.target.files); e.target.value = ''; });
+  ta.addEventListener('paste', e => {
+    const files = [...((e.clipboardData && e.clipboardData.files) || [])];
+    if (files.length) { e.preventDefault(); add(files); }
+  });
   ta.value = m.content;
   const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 400) + 'px'; };
-  ta.addEventListener('input', fit); fit(); ta.focus();
+  ta.addEventListener('input', fit); paint(); fit(); ta.focus();
   msgEl.querySelector('[data-e="cancel"]').onclick = () => renderThread();
-  msgEl.querySelector('[data-e="save"]').onclick = () => {
+  let saving = false;
+  saveBtn.onclick = async () => {
     const text = ta.value.trim();
-    if (!text && !(m.images && m.images.length) && !(m.files && m.files.length)) return;
+    if (busy || saving || (!text && !att.length)) return;
+    if (streamOf(c.id)) return toast('この会話は生成中のため、編集できません');
+    saving = true;
+    // 足した画像は、送るときと同じように、この端末に保存してから会話に入れる（会話には ID と名前だけを残す）
+    try {
+      for (const a of att) if (!a.file && a.fresh) { await attPut({ id: a.id, dataUrl: a.dataUrl, name: a.name, w: a.w, h: a.h, createdAt: Date.now() }); attMem.set(a.id, a.dataUrl); }
+    } catch (e) { saving = false; toast(`画像を保存できませんでした: ${e.message || e}`); return; }
+    const images = att.filter(a => !a.file).map(({ id, name, w, h }) => ({ id, name, w, h }));
+    const files = att.filter(a => a.file).map(({ id, name, kind, size, chars, text: body, cut }) => ({ id, name, kind, size, chars, text: body, ...(cut ? { cut: true } : {}) }));
     c.messages = c.messages.slice(0, idx);
-    c.messages.push({ role: 'user', content: text, ...(m.images && m.images.length ? { images: m.images } : {}), ...(m.files && m.files.length ? { files: m.files } : {}), createdAt: Date.now() });
+    c.messages.push({ role: 'user', content: text, ...(images.length ? { images } : {}), ...(files.length ? { files } : {}), createdAt: Date.now() });
     generate(c);
   };
 }
@@ -15005,6 +15052,7 @@ async function pdfText(u8) {
       if (typeof fc === 'number' && Array.isArray(ws)) ws.forEach((w, k) => { const v = get(w); if (typeof v === 'number') f.widths.set(fc + k, v); });
     }
     const encName = pdfName(enc) || '';
+    f.vert = f.type0 && /-V$/.test(encName); // Safari版 4: 縦書き用の字体
     if (f.type0) {
       if (/RKSJ/.test(encName)) f.decoder = 'shift_jis';
       else if (/EUC/.test(encName)) f.decoder = 'euc-jp';
@@ -15087,29 +15135,96 @@ async function pdfText(u8) {
     return { text: out, adv };
   }
   // 1 ページ（またはフォーム）の中身から文字を取り出す
-  async function contentText(bytes, res, depth) {
+  // Safari版 4: 文字を置いた位置を覚えておき、あとで並べる。
+  //  - 同じ行の中で、描いた順と左からの順が違うとき（字体が混ざった行で起きる）は、左からの順に直す
+  //  - 1 字ずつ縦に並べた縦書きは、列ごとに 1 行にする（前は 1 字ごとに改行になっていた）
+  //  - 座標の変換（cm・q・Q）も数える
+  const mmul = (a, b) => [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]];
+  const latinCh = ch => /[A-Za-z0-9.,;:!?)\]"'%&\-]/.test(ch || '');
+  function layoutItems(items) {
+    if (!items.length) return '';
+    const isText = it => it.block === undefined;
+    const short = it => it.rot || it.n <= 2;
+    // 縦書きの 1 字の「ます」の上と下（横向きに寝かせた字は、書き始めが上）
+    const top = it => (it.rot ? Math.max(it.y, it.ey) : it.y + it.h * 0.88);
+    const bot = it => (it.rot ? Math.min(it.y, it.ey) : it.y - it.h * 0.12);
+    const colGap = (a, b) => bot(a) - top(b);
+    const colStep = (a, b) => isText(a) && isText(b) && !a.vert && !b.vert && short(a) && short(b)
+      && Math.abs(b.x - a.x) <= Math.max(a.h, b.h) * 0.5 && top(b) < top(a) - Math.min(a.h, b.h) * 0.3
+      && colGap(a, b) >= -Math.max(a.h, b.h) * 0.6 && colGap(a, b) <= Math.max(a.h, b.h) * 3;
+    const sameRow = (a, b) => isText(a) && isText(b) && !a.vert && !b.vert && !a.rot && !b.rot && Math.abs(b.y - a.y) <= Math.max(0.5, b.h * 0.4);
+    const spaceBetween = (a, b, prev) => { const gap = b.x - a.ex, h = b.h; return !/\s$/.test(prev) && (gap > h * 1.2 || (gap > h * 0.2 && latinCh(prev[prev.length - 1]) && latinCh(b.s[0]))); };
+    let texts = 0, steps = 0;
+    for (let i = 0; i < items.length; i++) { if (isText(items[i])) texts++; if (i && colStep(items[i - 1], items[i])) steps++; }
+    let out = '';
+    const addBlock = t => { if (t) out += (out && !out.endsWith('\n') ? '\n' : '') + t + '\n'; };
+    if (steps >= 10 && steps >= texts * 0.5) {
+      // 縦書きのページ: 同じ列を下へ続く字はつなぎ、列が変わったら改行する
+      let a = null;
+      for (const b of items) {
+        if (!isText(b)) { addBlock(b.block); a = null; continue; }
+        if (!a) out += (out && !out.endsWith('\n') ? '\n' : '') + b.s;
+        else if (colStep(a, b)) {
+          const gap = colGap(a, b), h = Math.max(a.h, b.h);
+          out += (gap > h * 0.8 ? '　' : a.rot && b.rot && gap > h * 0.2 && latinCh(out[out.length - 1]) && latinCh(b.s[0]) ? ' ' : '') + b.s;
+        } else if (sameRow(a, b) && b.x >= a.x) out += (spaceBetween(a, b, out) ? ' ' : '') + b.s;
+        else out += '\n' + b.s;
+        a = b;
+      }
+      return out;
+    }
+    // 横書きのページ: 続けて描かれた同じ高さの字を 1 行にまとめ、行の中は左からの順にする
+    const lines = [];
+    let cur = null;
+    for (const it of items) {
+      if (!isText(it)) { lines.push(it); cur = null; continue; }
+      if (cur && !it.vert && !cur.vert && Math.abs(it.y - cur.y) <= Math.max(0.5, it.h * 0.4)) { cur.items.push(it); cur.y = it.y; }
+      else { cur = { items: [it], y: it.y, y0: it.y, vert: it.vert }; lines.push(cur); }
+    }
+    let lastY = null;
+    for (const ln of lines) {
+      if (ln.block !== undefined) { addBlock(ln.block); lastY = null; continue; }
+      let its = ln.items;
+      if (its.length > 1 && !its.some(x => x.rot) && its.some((x, i) => i && x.x < its[i - 1].x - 0.01)) its = its.map((x, i) => [x, i]).sort((p, q) => p[0].x - q[0].x || p[1] - q[1]).map(p => p[0]);
+      let text = '', a = null;
+      for (const b of its) {
+        if (a && b.s === a.s && Math.abs(b.x - a.x) < b.h * 0.15) continue; // 太字に見せるために同じ字を重ねて描いたもの
+        if (a && spaceBetween(a, b, text)) text += ' ';
+        text += b.s; a = b;
+      }
+      const h = its[0].h;
+      if (out && !out.endsWith('\n')) out += lastY !== null && Math.abs(ln.y0 - lastY) > h * 1.9 ? '\n\n' : '\n';
+      else if (out && lastY !== null && Math.abs(ln.y0 - lastY) > h * 1.9 && !out.endsWith('\n\n')) out += '\n';
+      out += text;
+      lastY = ln.y;
+    }
+    return out;
+  }
+  async function contentText(bytes, res, depth, ctm0) {
     const t = latin1Of(bytes);
     const L = pdfLexer(t, 0);
     const R = get(res) || {};
     const fontDict = get(R.Font) || {};
     const xobj = get(R.XObject) || {};
-    let out = '', font = null, size = 1, lead = 0;
+    let font = null, size = 1, lead = 0;
     let tm = [1, 0, 0, 1, 0, 0], tlm = [1, 0, 0, 1, 0, 0];
-    let lastY = null, endX = null;
+    let ctm = Array.isArray(ctm0) ? ctm0 : [1, 0, 0, 1, 0, 0];
+    const gs = [];
+    const items = [];
     const ops = [];
-    const latin = ch => /[A-Za-z0-9.,;:!?)\]"'%&\-]/.test(ch || '');
-    // 取り出した文字を足す。行が変わったら改行を、同じ行で離れていたら（英数字のあいだだけ）空白を入れる
-    const put = (str, adv) => {
-      const h = Math.abs(tm[3] || tm[0] || 1) * Math.abs(size || 1);
-      const y = tm[5], x = tm[4];
+    // 取り出した文字を、置いた位置といっしょに覚える。adv は進む幅、extra はそのあとに空ける幅（どちらも 1000 分の 1 の単位）
+    const put = (str, adv, extra) => {
+      const a = (adv / 1000) * size, e = ((adv + (extra || 0)) / 1000) * size;
+      const vert = !!(font && font.vert);
       if (str) {
-        if (lastY !== null && Math.abs(y - lastY) > Math.max(0.5, h * 0.4)) { out += Math.abs(y - lastY) > h * 1.9 ? '\n\n' : '\n'; endX = null; }
-        else if (endX !== null && !/\s$/.test(out) && (x - endX > h * 1.2 || (x - endX > h * 0.2 && latin(out[out.length - 1]) && latin(str[0])))) out += ' ';
-        lastY = y;
-        out += str;
+        const M = mmul(tm, ctm);
+        const h = Math.hypot(M[2], M[3]) * Math.abs(size || 1) || Math.abs(size || 1) || 1;
+        let n = 0;
+        for (const ch of str) { n++; void ch; }
+        items.push({ s: str, x: M[4], y: M[5], ex: M[4] + (vert ? -a * M[2] : a * M[0]), ey: M[5] + (vert ? -a * M[3] : a * M[1]), h, rot: !vert && Math.abs(M[1]) > Math.abs(M[0]), vert, n });
       }
-      tm[4] += (adv / 1000) * size * (tm[0] || 1);
-      endX = tm[4];
+      if (vert) { tm[4] -= e * tm[2]; tm[5] -= e * tm[3]; } // 縦書き用の字体は、下へ進む
+      else { tm[4] += e * tm[0]; tm[5] += e * tm[1]; }
     };
     const move = (tx, ty) => { tlm = [tlm[0], tlm[1], tlm[2], tlm[3], tx * tlm[0] + ty * tlm[2] + tlm[4], tx * tlm[1] + ty * tlm[3] + tlm[5]]; tm = tlm.slice(); };
     for (let guard = 0; guard < 5000000; guard++) {
@@ -15118,6 +15233,9 @@ async function pdfText(u8) {
       if (!v || !v.op) { ops.push(v); if (ops.length > 10000) ops.length = 0; continue; }
       const op = v.op;
       if (op === 'BT') { tm = [1, 0, 0, 1, 0, 0]; tlm = tm.slice(); }
+      else if (op === 'q') { if (gs.length < 200) gs.push([ctm, font, size, lead]); }
+      else if (op === 'Q') { if (gs.length) [ctm, font, size, lead] = gs.pop(); }
+      else if (op === 'cm' && ops.length >= 6) { const c = ops.slice(0, 6).map(x => +x || 0); if (c[0] || c[1] || c[2] || c[3]) ctm = mmul(c, ctm); }
       else if (op === 'Tf') { const fr = fontDict[pdfName(ops[0])]; font = fr ? await fontOf(fr) : null; size = typeof ops[1] === 'number' ? ops[1] : size; }
       else if (op === 'TL') lead = +ops[0] || 0;
       else if (op === 'Td') move(+ops[0] || 0, +ops[1] || 0);
@@ -15131,8 +15249,9 @@ async function pdfText(u8) {
         for (const x of ops[0]) {
           if (x && x.S !== undefined) { const r = showText(font, x.S); str += r.text; adv += r.adv; }
           else if (typeof x === 'number') {
-            adv -= x;
-            if (x < -250 && str && latin(str[str.length - 1]) && !str.endsWith(' ')) str += ' ';
+            if (!str) { put('', adv - x); adv = 0; } // 字の前の空きは、先に進めておく
+            else if (x < -250) { put(str, adv, -x); str = ''; adv = 0; } // 空けたところで分ける（別の字体の字が、あいだに入ることがある。英数字のあいだなら、並べるときに空白が入る）
+            else adv -= x;
           }
         }
         put(str, adv);
@@ -15140,7 +15259,11 @@ async function pdfText(u8) {
         const xo = objOf(xobj[pdfName(ops[0])]);
         if (xo && xo.stream && pdfName(xo.val.Subtype) === 'Form') {
           const b = await streamBytes(xo);
-          if (b) { const sub = await contentText(b, xo.val.Resources !== undefined ? xo.val.Resources : res, depth + 1); if (sub) out += (out && !out.endsWith('\n') ? '\n' : '') + sub + '\n'; lastY = null; endX = null; }
+          if (b) {
+            const fm = get(xo.val.Matrix);
+            const sub = await contentText(b, xo.val.Resources !== undefined ? xo.val.Resources : res, depth + 1, Array.isArray(fm) && fm.length >= 6 && fm.every(x => typeof x === 'number') && (fm[0] || fm[1] || fm[2] || fm[3]) ? mmul(fm, ctm) : ctm);
+            if (sub) items.push({ block: sub });
+          }
         }
       } else if (op === 'ID') {
         // 埋め込み画像のデータは飛ばす
@@ -15149,7 +15272,7 @@ async function pdfText(u8) {
       }
       ops.length = 0;
     }
-    return out;
+    return layoutItems(items);
   }
   const out = [];
   let total = 0;
@@ -15205,6 +15328,49 @@ async function extractFile(file) {
 }
 /* FILE-EXTRACT-END */
 
+/* ---------- Safari版 4: 添付の見直し ---------- */
+(() => {
+  const st = document.createElement('style');
+  st.id = 'dst-safari4-style';
+  st.textContent = [
+    '.msg.user .edit-box .attach-strip { margin: 0 0 8px; }',
+    '.msg.user .edit-box .row { flex-wrap: wrap; align-items: center; }',
+    '.msg.user .edit-box .edit-add { margin-right: auto; display: inline-flex; align-items: center; gap: 6px; }',
+    '.msg.user .edit-box .edit-add svg { width: 16px; height: 16px; flex: none; }',
+    '.msg.user .edit-box .edit-busy { flex: 1 0 100%; font-size: 12px; color: var(--muted); text-align: right; }',
+    '.lightbox.dst-ftv { cursor: default; padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); }',
+    '.dst-ftv-panel { background: var(--surface); color: var(--text); border-radius: 14px; width: min(760px, 100%); max-height: 100%; display: flex; flex-direction: column; overflow: hidden; }',
+    '.dst-ftv-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px 6px 16px; }',
+    '.dst-ftv-name { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+    '.dst-ftv-meta { padding: 0 16px 8px; font-size: 12px; line-height: 1.6; color: var(--muted); border-bottom: 1px solid var(--border); }',
+    '.dst-ftv-body { padding: 12px 16px 16px; flex: 1 1 auto; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; user-select: text; -webkit-user-select: text; }',
+  ].join('\n');
+  document.head.appendChild(st);
+})();
+// 添付ファイルから取り出した文章を、ページの中で開く
+function dstShowFileText(f) {
+  let box = document.getElementById('dstFtv');
+  if (!box) {
+    const close = () => box.classList.remove('open');
+    box = h('div', { class: 'lightbox dst-ftv', id: 'dstFtv', role: 'dialog', 'aria-modal': 'true', 'aria-label': '添付ファイルから取り出した文章' },
+      h('div', { class: 'dst-ftv-panel' },
+        h('div', { class: 'dst-ftv-head' }, h('div', { class: 'dst-ftv-name' }), h('button', { class: 'btn', type: 'button', id: 'dstFtvClose', text: '閉じる', onclick: close })),
+        h('div', { class: 'dst-ftv-meta' }),
+        h('div', { class: 'dst-ftv-body', tabindex: '0' })));
+    box.addEventListener('click', e => { if (e.target === box) close(); });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && box.classList.contains('open')) { close(); e.stopImmediatePropagation(); } }, true);
+    document.body.appendChild(box);
+  }
+  const text = String((f && f.text) || '');
+  const all = (f && f.chars) || text.length;
+  box.querySelector('.dst-ftv-name').textContent = (f && f.name) || 'ファイル';
+  box.querySelector('.dst-ftv-meta').textContent = `${(f && f.kind) || 'ファイル'}・${fmtCount(all)} 字${f && f.cut ? `（長いため、先頭の ${fmtCount(text.length)} 字だけを取り込みました）` : ''}。これがファイルから取り出した文章で、モデルが読むのはこの文章です。${text.length > 30000 ? `モデルには先頭の 30,000 字をそのまま渡し、続きは必要なときにモデルが読みます。` : ''}`;
+  const body = box.querySelector('.dst-ftv-body');
+  body.textContent = text;
+  box.classList.add('open');
+  body.scrollTop = 0;
+}
+
 // 画像を読み込み、長辺 2400px 以内の JPEG にする（写真の位置情報などのメタデータも消える）
 async function prepareImage(file) {
   const url = URL.createObjectURL(file);
@@ -15246,7 +15412,7 @@ async function addFiles(files) {
   }
 }
 const fmtCount = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-// 添付ファイルの札（名前・種類・字数）。押すと取り出した文章を別のタブで開く
+// 添付ファイルの札（名前・種類・字数）。押すと取り出した文章をページの中で開く（Safari版 4）
 function fileChip(f, n, onRemove) {
   const t = document.createElement('div');
   t.className = 'att-file';
@@ -15264,11 +15430,7 @@ function fileChip(f, n, onRemove) {
   t.append(ic, box);
   t.addEventListener('click', e => {
     if (e.target.closest('.att-x')) return;
-    try {
-      const url = URL.createObjectURL(new Blob([f.text || ''], { type: 'text/plain;charset=utf-8' }));
-      window.open(url, '_blank');
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-    } catch {}
+    dstShowFileText(f);
   });
   if (onRemove) {
     const x = document.createElement('button');
@@ -15830,7 +15992,7 @@ function syncRender(ids) {
   renderSidebar();
   if (sync.currentGone) { sync.currentGone = false; renderAll(); toast('開いていた会話は、ほかの端末で削除されました'); return; }
   if (!currentId || !ids.has(currentId) || !getConv(currentId)) return;
-  const busy = document.activeElement && threadEl.contains(document.activeElement) && /^(TEXTAREA|INPUT)$/.test(document.activeElement.tagName);
+  const busy = (document.activeElement && threadEl.contains(document.activeElement) && /^(TEXTAREA|INPUT)$/.test(document.activeElement.tagName)) || !!threadEl.querySelector('.msg.user .edit-box');
   if (busy || streams.has(currentId)) { sync.needRender = true; return; }
   const top = scrollEl.scrollTop, stick = nearBottom();
   renderThread();
@@ -15995,7 +16157,7 @@ async function syncStart() {
   addEventListener('focus', () => syncPull());
   // 入力欄から離れたら、待たせていた描き直しをする
   document.addEventListener('focusout', () => setTimeout(() => {
-    if (!sync.needRender || (document.activeElement && threadEl.contains(document.activeElement))) return;
+    if (!sync.needRender || (document.activeElement && threadEl.contains(document.activeElement)) || threadEl.querySelector('.msg.user .edit-box')) return;
     sync.needRender = false;
     syncRender(new Set([currentId]));
   }, 0));
